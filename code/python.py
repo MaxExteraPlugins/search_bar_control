@@ -14,7 +14,7 @@ __id__ = "search_bar_control"
 __name__ = "Search Bar Control"
 __description__ = "Pins the search bar on the main page and helps collapse stories."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "4.0.15"
+__version__ = "4.0.16"
 __icon__ = "MaxExteraPluginsStickers/3"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.5.1"
@@ -101,6 +101,7 @@ class ScrollYHook(MethodHook):
         self._search_dp = None
         self._scroll_vertically_depth = 0
         self._hooked_lm_classes = set()
+        self._lm_to_activity = {}
 
     def _resolve_field(self, instance, name):
         cls_obj = instance.getClass()
@@ -369,8 +370,22 @@ class ScrollYHook(MethodHook):
         except Exception:
             pass
 
+    def _get_activity_for_lm(self, lm):
+        try:
+            from java.lang import System
+            ref = self._lm_to_activity.get(int(System.identityHashCode(lm)))
+            if ref is not None:
+                inst = ref()
+                if inst is not None:
+                    return inst
+        except Exception:
+            pass
+        return self._last_instance
+
     def _ensure_lm_hooked(self, instance):
         try:
+            from java.lang import System
+            from java.lang.ref import WeakReference
             view_pages = self._get_field(instance, "viewPages")
             if view_pages is None:
                 return
@@ -380,6 +395,7 @@ class ScrollYHook(MethodHook):
                 lm = self._get_field(page, "layoutManager")
                 if lm is None:
                     continue
+                self._lm_to_activity[int(System.identityHashCode(lm))] = WeakReference(instance).get
                 cls_obj = lm.getClass()
                 cls_name = str(cls_obj.getName())
                 if cls_name not in self._hooked_lm_classes:
@@ -396,6 +412,8 @@ class ScrollYHook(MethodHook):
                 return
 
             fval = float(value)
+            if self._last_instance is not None and not self._last_instance.equals(param.thisObject):
+                self._expanded_by_user = False
             self._last_instance = param.thisObject
             self._ensure_lm_hooked(param.thisObject)
 
@@ -479,7 +497,7 @@ class ScrollVerticallyByHook(MethodHook):
         pushed = False
         try:
             if len(param.args) > 0 and int(param.args[0]) < 0:
-                inst = self.syh._last_instance
+                inst = self.syh._get_activity_for_lm(param.thisObject)
                 if inst is not None and self.syh._should_pin(inst):
                     self.syh._scroll_vertically_depth += 1
                     pushed = True
@@ -505,7 +523,7 @@ class ScrollToPositionWithOffsetHook(MethodHook):
         try:
             if len(param.args) < 2:
                 return
-            inst = self.syh._last_instance
+            inst = self.syh._get_activity_for_lm(param.thisObject)
             if inst is None or not self.syh._should_pin(inst):
                 return
             if self.syh._get_field(param.thisObject, "fixOffset") == True:
@@ -564,6 +582,17 @@ class CheckSearchVisibilityHook(MethodHook):
 
     def after_hooked_method(self, param):
         self.syh._ensure_search_visible(param.thisObject)
+
+
+class CreateViewHook(MethodHook):
+
+    def __init__(self, scroll_y_hook):
+        self.syh = scroll_y_hook
+
+    def after_hooked_method(self, param):
+        inst = param.thisObject
+        self.syh._last_instance = inst
+        self.syh._ensure_lm_hooked(inst)
 
 
 class OnTransitionEndHook(MethodHook):
@@ -641,10 +670,8 @@ class OnResumeHook(MethodHook):
             if info is not None:
                 vp, list_view, lm, first_pos, target_offset, target_top = info
                 holder = list_view.findViewHolderForAdapterPosition(first_pos)
-                if holder is not None:
-                    top = int(holder.itemView.getTop())
-                    if top >= target_top - 4:
-                        self._was_at_top = True
+                if holder is None or int(holder.itemView.getTop()) >= target_top - 4:
+                    self._was_at_top = True
         except Exception:
             pass
 
@@ -681,6 +708,7 @@ class OnResumeHook(MethodHook):
                     pass
 
             run_on_ui_thread(restore_top)
+            run_on_ui_thread(restore_top, 250)
         except Exception:
             pass
 
@@ -1397,6 +1425,11 @@ class SearchBarControlPlugin(BasePlugin):
 
         try:
             self.hook_all_methods(cls, "onTransitionAnimationEnd", OnTransitionEndHook(scroll_hook))
+        except Exception:
+            pass
+
+        try:
+            self.hook_all_methods(cls, "createView", CreateViewHook(scroll_hook))
         except Exception:
             pass
 
