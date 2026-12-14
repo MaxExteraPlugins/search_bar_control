@@ -14,7 +14,7 @@ __id__ = "search_bar_control"
 __name__ = "Search Bar Control"
 __description__ = "Pins the search bar on the main page and helps collapse stories."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "4.0.16"
+__version__ = "4.0.20"
 __icon__ = "MaxExteraPluginsStickers/3"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.5.1"
@@ -92,6 +92,8 @@ class ScrollYHook(MethodHook):
     def __init__(self, plugin):
         self.plugin = plugin
         self._field_cache = {}
+        self._method_cache = {}
+        self._eligible_cache = {}
         self._expanded_by_user = False
         self._last_instance = None
         self._dp81 = None
@@ -105,7 +107,7 @@ class ScrollYHook(MethodHook):
 
     def _resolve_field(self, instance, name):
         cls_obj = instance.getClass()
-        cache_key = (id(cls_obj), name)
+        cache_key = (str(cls_obj.getName()), name)
         if cache_key in self._field_cache:
             return self._field_cache[cache_key]
         try:
@@ -122,6 +124,43 @@ class ScrollYHook(MethodHook):
             pass
         self._field_cache[cache_key] = None
         return None
+
+    def _resolve_method(self, instance, name, *param_types):
+        cls_obj = instance.getClass()
+        cache_key = (str(cls_obj.getName()), name, len(param_types))
+        if cache_key in self._method_cache:
+            return self._method_cache[cache_key]
+        try:
+            cls = cls_obj
+            while cls is not None:
+                try:
+                    m = cls.getDeclaredMethod(name, *param_types)
+                    m.setAccessible(True)
+                    self._method_cache[cache_key] = m
+                    return m
+                except Exception:
+                    cls = cls.getSuperclass()
+        except Exception:
+            pass
+        self._method_cache[cache_key] = None
+        return None
+
+    def _call_set_scroll_y(self, instance, val):
+        try:
+            m = self._resolve_method(instance, "setScrollY", JFloat.TYPE)
+            if m is not None:
+                m.invoke(instance, JFloat(float(val)))
+        except Exception:
+            pass
+
+    def _call_is_support_search(self, instance):
+        try:
+            m = self._resolve_method(instance, "isSupportSearch")
+            if m is not None:
+                return bool(m.invoke(instance))
+        except Exception:
+            pass
+        return True
 
     def _get_field(self, instance, name):
         f = self._resolve_field(instance, name)
@@ -143,11 +182,51 @@ class ScrollYHook(MethodHook):
         return False
 
     def _get_folder_id(self, instance):
+        try:
+            from java.lang import System
+            ihc = int(System.identityHashCode(instance))
+            cached = self._eligible_cache.get(ihc)
+            if cached is not None:
+                return cached[1]
+        except Exception:
+            pass
         v = self._get_field(instance, "folderId")
         return int(v) if v is not None else 0
 
+    def _is_eligible_dialogs(self, instance):
+        if instance is None:
+            return False
+        try:
+            from java.lang import System
+            ihc = int(System.identityHashCode(instance))
+            cached = self._eligible_cache.get(ihc)
+            if cached is not None:
+                return cached[0]
+        except Exception:
+            ihc = None
+        folder_id = self._get_field(instance, "folderId")
+        folder_id = int(folder_id) if folder_id is not None else 0
+        eligible = True
+        if self._get_field(instance, "onlySelect") == True:
+            eligible = False
+        elif (cid := self._get_field(instance, "communityId")) is not None and int(cid) != 0:
+            eligible = False
+        elif (dtype := self._get_field(instance, "initialDialogsType")) is not None and int(dtype) != 0:
+            eligible = False
+        elif self._get_field(instance, "inPreviewMode") == True:
+            eligible = False
+        elif folder_id not in (0, 1):
+            eligible = False
+        if ihc is not None:
+            if len(self._eligible_cache) > 64:
+                self._eligible_cache.clear()
+            self._eligible_cache[ihc] = (eligible, folder_id)
+        return eligible
+
     def _should_pin(self, instance):
-        mode = self.plugin.get_setting("pin_mode", 0)
+        if not self._is_eligible_dialogs(instance):
+            return False
+        mode = self.plugin._pin_mode
         folder_id = self._get_folder_id(instance)
         is_archive = (folder_id == 1)
         if mode == 0 and not is_archive:
@@ -243,6 +322,8 @@ class ScrollYHook(MethodHook):
 
     def apply_style(self, instance):
         try:
+            if not self._is_eligible_dialogs(instance):
+                return
             search_field = self._get_field(instance, "fragmentSearchField")
             if search_field is None:
                 return
@@ -331,7 +412,7 @@ class ScrollYHook(MethodHook):
             if search_field is None:
                 return
             try:
-                if not inst.isSupportSearch():
+                if not self._call_is_support_search(inst):
                     return
             except Exception:
                 pass
@@ -367,6 +448,19 @@ class ScrollYHook(MethodHook):
                 search_field.setVisibility(0)
             if float(search_field.getAlpha()) < 1.0:
                 search_field.setAlpha(jfloat(1.0))
+
+            collapse = self.plugin._collapse_stories
+            is_archive = (self._get_folder_id(inst) == 1)
+            has_stories = (self._get_field(inst, "hasStories") == True)
+            if collapse and not is_archive and not self._expanded_by_user:
+                has_stories = False
+            min_y = -self._get_dp81() if has_stories else 0.0
+            sy = self._get_field(inst, "scrollYOffset")
+            if sy is not None and float(sy) < min_y:
+                self._call_set_scroll_y(inst, min_y)
+                fv = self._get_field(inst, "fragmentView")
+                if fv is not None:
+                    fv.invalidate()
         except Exception:
             pass
 
@@ -412,13 +506,15 @@ class ScrollYHook(MethodHook):
                 return
 
             fval = float(value)
+            if not self._is_eligible_dialogs(param.thisObject):
+                return
             if self._last_instance is not None and not self._last_instance.equals(param.thisObject):
                 self._expanded_by_user = False
+                self._style_applied = False
             self._last_instance = param.thisObject
-            self._ensure_lm_hooked(param.thisObject)
 
             should_pin = self._should_pin(param.thisObject)
-            collapse = self.plugin.get_setting("collapse_stories", False)
+            collapse = self.plugin._collapse_stories
 
             folder_id = self._get_folder_id(param.thisObject)
             is_archive = (folder_id == 1)
@@ -466,7 +562,7 @@ class GetMaxScrollYOffsetHook(MethodHook):
             self.syh._last_instance = param.thisObject
             if not self.syh._should_pin(param.thisObject):
                 return
-            collapse = self.syh.plugin.get_setting("collapse_stories", False)
+            collapse = self.syh.plugin._collapse_stories
             is_archive = (self.syh._get_folder_id(param.thisObject) == 1)
             has_stories = (self.syh._get_field(param.thisObject, "hasStories") == True)
             if collapse and not is_archive and not self.syh._expanded_by_user:
@@ -555,7 +651,7 @@ class ScrollToPositionWithOffsetHook(MethodHook):
             if pos != first_pos:
                 return
 
-            collapse = self.syh.plugin.get_setting("collapse_stories", False)
+            collapse = self.syh.plugin._collapse_stories
             is_archive = (self.syh._get_folder_id(inst) == 1)
             has_stories = (self.syh._get_field(inst, "hasStories") == True)
             if collapse and not is_archive and not self.syh._expanded_by_user:
@@ -595,6 +691,27 @@ class CreateViewHook(MethodHook):
         self.syh._ensure_lm_hooked(inst)
 
 
+class UpdateHasStoriesHook(MethodHook):
+
+    def __init__(self, scroll_y_hook):
+        self.syh = scroll_y_hook
+
+    def after_hooked_method(self, param):
+        try:
+            inst = param.thisObject
+            self.syh._last_instance = inst
+            if not self.syh._should_pin(inst):
+                return
+            collapse = self.syh.plugin._collapse_stories
+            is_archive = (self.syh._get_folder_id(inst) == 1)
+            if collapse and not is_archive and not self.syh._expanded_by_user:
+                self.syh._force_collapsed_stories(inst)
+                self.syh._set_field(inst, "scrollAdditionalOffset", jfloat(0.0))
+            self.syh._ensure_search_visible(inst)
+        except Exception:
+            pass
+
+
 class OnTransitionEndHook(MethodHook):
 
     def __init__(self, scroll_y_hook):
@@ -631,7 +748,7 @@ class OnResumeHook(MethodHook):
         except Exception:
             pass
 
-        collapse = self.syh.plugin.get_setting("collapse_stories", False)
+        collapse = self.syh.plugin._collapse_stories
         is_archive = (self.syh._get_folder_id(inst) == 1)
         has_stories = (self.syh._get_field(inst, "hasStories") == True)
         if collapse and not is_archive and not self.syh._expanded_by_user:
@@ -651,7 +768,7 @@ class OnResumeHook(MethodHook):
             self.syh._ensure_lm_hooked(inst)
             if not self.syh._should_pin(inst):
                 return
-            collapse = self.syh.plugin.get_setting("collapse_stories", False)
+            collapse = self.syh.plugin._collapse_stories
             is_archive = (self.syh._get_folder_id(inst) == 1)
             if collapse and not is_archive and not self.syh._expanded_by_user:
                 self.syh._force_collapsed_stories(inst)
@@ -703,7 +820,7 @@ class OnResumeHook(MethodHook):
                     holder = lv2.findViewHolderForAdapterPosition(fp2)
                     if holder is not None and int(holder.itemView.getTop()) < ttop2:
                         lm2.scrollToPositionWithOffset(fp2, toff2)
-                        inst.setScrollY(jfloat(float(toff2)))
+                        self.syh._call_set_scroll_y(inst, toff2)
                 except Exception:
                     pass
 
@@ -760,7 +877,7 @@ class ShowSearchHook(MethodHook):
                         holder = lv.findViewHolderForAdapterPosition(fp)
                         if holder is not None and int(holder.itemView.getTop()) < ttop:
                             lm.scrollToPositionWithOffset(fp, toff)
-                            inst.setScrollY(jfloat(float(toff)))
+                            self.syh._call_set_scroll_y(inst, toff)
                         self.syh._ensure_search_visible(inst)
                     except Exception:
                         pass
@@ -779,9 +896,7 @@ class ScrollToTopHook(MethodHook):
     def before_hooked_method(self, param):
         try:
             if len(param.args) >= 2 and bool(param.args[1]):
-                collapse = self.syh.plugin.get_setting(
-                    "collapse_stories", False
-                )
+                collapse = self.syh.plugin._collapse_stories
                 folder_id = self.syh._get_folder_id(param.thisObject)
                 if collapse and folder_id != 1 and not self.syh._expanded_by_user:
                     self.syh._expanded_by_user = True
@@ -798,9 +913,7 @@ class OpenSelfStoriesHook(MethodHook):
 
     def before_hooked_method(self, param):
         try:
-            collapse = self.syh.plugin.get_setting(
-                "collapse_stories", False
-            )
+            collapse = self.syh.plugin._collapse_stories
             if not collapse:
                 return
             instance = self.syh._last_instance
@@ -892,12 +1005,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -922,19 +1050,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -957,30 +1094,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -1036,7 +1177,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -1099,25 +1240,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -1198,26 +1321,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -1231,7 +1336,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -1246,7 +1352,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -1261,11 +1367,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -1273,7 +1380,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -1285,7 +1391,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -1326,7 +1435,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -1381,8 +1490,28 @@ class SearchBarControlPlugin(BasePlugin):
     def on_app_event(self, event_type):
         if hasattr(self, "_author_helper"):
             self._author_helper.on_event(event_type)
+        try:
+            name = str(event_type).upper()
+            if name.endswith("RESUME") or name.endswith("START"):
+                scroll_hook = getattr(self, "_scroll_hook", None)
+                if scroll_hook is not None:
+                    def check_resume():
+                        try:
+                            frag = get_last_fragment()
+                            cls = find_class("org.telegram.ui.DialogsActivity")
+                            if frag is not None and cls is not None and cls.isInstance(frag):
+                                scroll_hook._last_instance = frag
+                                scroll_hook._ensure_lm_hooked(frag)
+                                scroll_hook._ensure_search_visible(frag)
+                        except Exception:
+                            pass
+                    run_on_ui_thread(check_resume)
+        except Exception:
+            pass
 
     def on_plugin_load(self):
+        self._pin_mode = int(self.get_setting("pin_mode", 0) or 0)
+        self._collapse_stories = bool(self.get_setting("collapse_stories", False))
         self._author_helper = AuthorChannelHelper(self, icon_sticker="MaxExteraPluginsStickers/3")
         self._author_helper.on_load()
         cls = find_class("org.telegram.ui.DialogsActivity")
@@ -1434,6 +1563,49 @@ class SearchBarControlPlugin(BasePlugin):
             pass
 
         try:
+            self.hook_all_methods(cls, "updateStoriesVisibility", UpdateHasStoriesHook(scroll_hook))
+        except Exception:
+            pass
+
+        def sync_existing():
+            try:
+                frag = get_last_fragment()
+                if frag is None or not cls.isInstance(frag):
+                    return
+                scroll_hook._last_instance = frag
+                scroll_hook._ensure_lm_hooked(frag)
+                if not scroll_hook._should_pin(frag):
+                    return
+                collapse = self._collapse_stories
+                is_archive = (scroll_hook._get_folder_id(frag) == 1)
+                if collapse and not is_archive and not scroll_hook._expanded_by_user:
+                    scroll_hook._force_collapsed_stories(frag)
+                has_stories = (scroll_hook._get_field(frag, "hasStories") == True)
+                if collapse and not is_archive and not scroll_hook._expanded_by_user:
+                    has_stories = False
+                min_y = -scroll_hook._get_dp81() if has_stories else 0.0
+                sy = scroll_hook._get_field(frag, "scrollYOffset")
+                if sy is None or float(sy) < min_y:
+                    scroll_hook._call_set_scroll_y(frag, min_y)
+                scroll_hook._ensure_search_visible(frag)
+                scroll_hook.apply_style(frag)
+                info = on_resume_hook._get_top_info(frag)
+                if info is not None:
+                    _, lv, lm, fp, toff, ttop = info
+                    holder = lv.findViewHolderForAdapterPosition(fp)
+                    if holder is not None:
+                        top = int(holder.itemView.getTop())
+                        search_h = scroll_hook._get_search_dp()
+                        if (ttop - search_h - 4) <= top < ttop:
+                            lm.scrollToPositionWithOffset(fp, toff)
+            except Exception:
+                pass
+
+        run_on_ui_thread(sync_existing)
+        run_on_ui_thread(sync_existing, 500)
+        run_on_ui_thread(sync_existing, 1200)
+
+        try:
             self.hook_all_methods(
                 cls, "scrollToTop", ScrollToTopHook(scroll_hook)
             )
@@ -1473,6 +1645,15 @@ class SearchBarControlPlugin(BasePlugin):
             except Exception:
                 pass
         return handler
+
+    def _on_pin_mode_change(self, new_value):
+        try:
+            self._pin_mode = int(new_value)
+        except Exception:
+            self._pin_mode = 0
+
+    def _on_collapse_stories_change(self, new_value):
+        self._collapse_stories = bool(new_value)
 
     def _on_style_change(self, new_value=None):
         try:
@@ -1743,6 +1924,7 @@ class SearchBarControlPlugin(BasePlugin):
                     "Только в архиве",
                     "Везде (главная+архив)",
                 ],
+                on_change=self._on_pin_mode_change,
             ),
             Divider(),
             Header(text="Stories" if not is_ru else "Истории"),
@@ -1756,6 +1938,7 @@ class SearchBarControlPlugin(BasePlugin):
                 key="collapse_stories",
                 text="Collapse Stories" if not is_ru else "Свернуть истории",
                 default=False,
+                on_change=self._on_collapse_stories_change,
             ),
             Divider(),
             Header(text="Panel Customization" if not is_ru else "Кастомизация панели"),
@@ -1795,6 +1978,22 @@ class SearchBarControlPlugin(BasePlugin):
 
     def on_plugin_unload(self):
         self._dismiss_picker()
+        factory = getattr(self, "_preview_factory", None)
+        if factory is not None:
+            try:
+                factory.release()
+            except Exception:
+                pass
+            self._preview_factory = None
+        if hasattr(self, "_preview_refs") and self._preview_refs is not None:
+            self._preview_refs.clear()
+        scroll_hook = getattr(self, "_scroll_hook", None)
+        if scroll_hook is not None:
+            scroll_hook._last_instance = None
+            scroll_hook._lm_to_activity.clear()
+            scroll_hook._eligible_cache.clear()
+            scroll_hook._field_cache.clear()
+            scroll_hook._method_cache.clear()
         if hasattr(self, "_author_helper"):
             self._author_helper.on_unload()
 
