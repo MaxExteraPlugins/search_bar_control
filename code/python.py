@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from typing import Any, List
 from java.lang import Float as JFloat, Boolean as JBoolean, Integer as JInteger
-from java import jfloat, dynamic_proxy
+from java import jfloat, jarray, dynamic_proxy
 from base_plugin import BasePlugin, MethodHook
 from hook_utils import find_class
 from ui.settings import Switch, Header, Selector, Input, Text, Divider, Custom, SimpleSettingFactory
@@ -14,7 +14,7 @@ __id__ = "search_bar_control"
 __name__ = "Search Bar Control"
 __description__ = "Pins the search bar on the main page and helps collapse stories."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "4.0.20"
+__version__ = "4.1.0"
 __icon__ = "MaxExteraPluginsStickers/3"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.5.1"
@@ -85,6 +85,254 @@ def unsigned(c):
     if c is None:
         return 0
     return c if c >= 0 else c + 0x100000000
+
+
+# ============================================================
+# Material Design 3 (M3 / Material You) Python UI Helpers
+# Pure Python bit-shifting (Chaquopy-safe: no Color.red/rgb)
+# ============================================================
+
+def _to_jint(c):
+    c = int(c) & 0xFFFFFFFF
+    return c - 0x100000000 if c >= 0x80000000 else c
+
+
+def _m3_dp(val):
+    try:
+        from org.telegram.messenger import AndroidUtilities
+        return int(AndroidUtilities.dp(jfloat(float(val))))
+    except Exception:
+        return int(round(float(val) * 2.75))
+
+
+def _m3_blend(c1, c2, ratio):
+    c1 = int(c1) & 0xFFFFFFFF
+    c2 = int(c2) & 0xFFFFFFFF
+    inv = 1.0 - float(ratio)
+    r1, g1, b1 = (c1 >> 16) & 0xFF, (c1 >> 8) & 0xFF, c1 & 0xFF
+    r2, g2, b2 = (c2 >> 16) & 0xFF, (c2 >> 8) & 0xFF, c2 & 0xFF
+    r = max(0, min(255, int(r1 * inv + r2 * ratio)))
+    g = max(0, min(255, int(g1 * inv + g2 * ratio)))
+    b = max(0, min(255, int(b1 * inv + b2 * ratio)))
+    return 0xFF000000 | (r << 16) | (g << 8) | b
+
+
+def _m3_with_alpha(c, alpha_byte):
+    return _to_jint((int(c) & 0x00FFFFFF) | ((int(alpha_byte) & 0xFF) << 24))
+
+
+def _m3_haptic(view):
+    try:
+        from android.view import HapticFeedbackConstants
+        if view is not None:
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    except Exception:
+        pass
+
+
+def _m3_nav_bottom():
+    try:
+        from org.telegram.messenger import AndroidUtilities
+        return max(0, int(AndroidUtilities.navigationBarHeight))
+    except Exception:
+        return 0
+
+
+class _M3Palette:
+    @staticmethod
+    def _sys_color(ctx, name, fallback):
+        try:
+            from android.os import Build
+            if ctx is not None and int(Build.VERSION.SDK_INT) >= 31:
+                res_id = ctx.getResources().getIdentifier(name, "color", "android")
+                if res_id != 0:
+                    return int(ctx.getColor(res_id)) & 0xFFFFFFFF
+        except Exception:
+            pass
+        return fallback
+
+    @classmethod
+    def resolve(cls, ctx=None):
+        is_dark = False
+        try:
+            from org.telegram.ui.ActionBar import Theme
+            is_dark = bool(Theme.isCurrentThemeDark())
+        except Exception:
+            pass
+        if ctx is None:
+            try:
+                from org.telegram.messenger import ApplicationLoader
+                ctx = ApplicationLoader.applicationContext
+            except Exception:
+                ctx = None
+        return cls(ctx, is_dark)
+
+    def __init__(self, ctx, is_dark):
+        self.dark = is_dark
+        sc = self._sys_color
+        if is_dark:
+            n900 = sc(ctx, "system_neutral1_900", 0xFF191C20)
+            n800 = sc(ctx, "system_neutral1_800", 0xFF2E3135)
+            n1000 = sc(ctx, "system_neutral1_1000", 0xFF0C0E12)
+            n100 = sc(ctx, "system_neutral1_100", 0xFFE2E2E9)
+            nv200 = sc(ctx, "system_neutral2_200", 0xFFC4C6D0)
+            nv400 = sc(ctx, "system_neutral2_400", 0xFF8E9099)
+            nv700 = sc(ctx, "system_neutral2_700", 0xFF44474F)
+
+            self.surface = _to_jint(_m3_blend(n900, n1000, 0.55))
+            self.surface_container_low = _to_jint(_m3_blend(n900, n1000, 0.25))
+            self.surface_container = _to_jint(n900)
+            self.surface_container_high = _to_jint(_m3_blend(n900, n800, 0.45))
+            self.surface_container_highest = _to_jint(_m3_blend(n900, n800, 0.85))
+
+            self.primary = _to_jint(sc(ctx, "system_accent1_200", 0xFFB0C6FF))
+            self.on_primary = _to_jint(sc(ctx, "system_accent1_800", 0xFF002D6E))
+            self.primary_container = _to_jint(sc(ctx, "system_accent1_700", 0xFF28437F))
+            self.on_primary_container = _to_jint(sc(ctx, "system_accent1_100", 0xFFD9E2FF))
+
+            self.secondary_container = _to_jint(sc(ctx, "system_accent2_700", 0xFF3E4759))
+            self.on_secondary_container = _to_jint(sc(ctx, "system_accent2_100", 0xFFDAE2F9))
+
+            self.error_container = _to_jint(0xFF5C1A1B)
+            self.on_error_container = _to_jint(0xFFFFDAD6)
+
+            self.on_surface = _to_jint(n100)
+            self.on_surface_variant = _to_jint(nv200)
+            self.outline = _to_jint(nv400)
+            self.outline_variant = _to_jint(nv700)
+        else:
+            n10 = sc(ctx, "system_neutral1_10", 0xFFFBFBFF)
+            n50 = sc(ctx, "system_neutral1_50", 0xFFF0F1F8)
+            n100 = sc(ctx, "system_neutral1_100", 0xFFE3E5EE)
+            n900 = sc(ctx, "system_neutral1_900", 0xFF1A1B20)
+            nv700 = sc(ctx, "system_neutral2_700", 0xFF45464F)
+            nv500 = sc(ctx, "system_neutral2_500", 0xFF757780)
+            nv200 = sc(ctx, "system_neutral2_200", 0xFFC5C6D0)
+
+            self.surface = _to_jint(_m3_blend(n10, n50, 0.25))
+            self.surface_container_low = _to_jint(_m3_blend(n10, n50, 0.55))
+            self.surface_container = _to_jint(n50)
+            self.surface_container_high = _to_jint(_m3_blend(n50, n100, 0.50))
+            self.surface_container_highest = _to_jint(n100)
+
+            self.primary = _to_jint(sc(ctx, "system_accent1_600", 0xFF3E5AA9))
+            self.on_primary = _to_jint(0xFFFDFDFF)
+            self.primary_container = _to_jint(sc(ctx, "system_accent1_100", 0xFFD9E2FF))
+            self.on_primary_container = _to_jint(sc(ctx, "system_accent1_900", 0xFF001945))
+
+            self.secondary_container = _to_jint(sc(ctx, "system_accent2_100", 0xFFDAE2F9))
+            self.on_secondary_container = _to_jint(sc(ctx, "system_accent2_900", 0xFF131C2B))
+
+            self.error_container = _to_jint(0xFFFCE4E4)
+            self.on_error_container = _to_jint(0xFF8C1D18)
+
+            self.on_surface = _to_jint(n900)
+            self.on_surface_variant = _to_jint(nv700)
+            self.outline = _to_jint(nv500)
+            self.outline_variant = _to_jint(nv200)
+
+
+def _m3_shape(bg_color, top_r_dp, bot_r_dp, stroke_color=0):
+    from android.graphics.drawable import GradientDrawable
+    gd = GradientDrawable()
+    gd.setColor(_to_jint(bg_color))
+    t_r = float(_m3_dp(top_r_dp))
+    b_r = float(_m3_dp(bot_r_dp))
+    if top_r_dp == bot_r_dp:
+        gd.setCornerRadius(jfloat(t_r))
+    else:
+        gd.setCornerRadii(jarray(jfloat)([t_r, t_r, t_r, t_r, b_r, b_r, b_r, b_r]))
+    if stroke_color:
+        gd.setStroke(max(1, _m3_dp(1)), _to_jint(stroke_color))
+    return gd
+
+
+def _m3_ripple(bg_color, ripple_color, top_r_dp, bot_r_dp, stroke_color=0):
+    from android.graphics.drawable import GradientDrawable, RippleDrawable
+    from android.content.res import ColorStateList
+    t_r = float(_m3_dp(top_r_dp))
+    b_r = float(_m3_dp(bot_r_dp))
+
+    content = _m3_shape(bg_color, top_r_dp, bot_r_dp, stroke_color)
+
+    mask = GradientDrawable()
+    mask.setColor(_to_jint(0xFFFFFFFF))
+    if top_r_dp == bot_r_dp:
+        mask.setCornerRadius(jfloat(t_r))
+    else:
+        mask.setCornerRadii(jarray(jfloat)([t_r, t_r, t_r, t_r, b_r, b_r, b_r, b_r]))
+
+    return RippleDrawable(ColorStateList.valueOf(_to_jint(ripple_color)), content, mask)
+
+
+def _m3_make_click(fn):
+    from android.view import View as _V
+
+    class _ClickProxy(dynamic_proxy(_V.OnClickListener)):
+        def __init__(self, cb):
+            super().__init__()
+            self._cb = cb
+
+        def onClick(self, v):
+            _m3_haptic(v)
+            try:
+                self._cb(v)
+            except Exception:
+                pass
+
+    return _ClickProxy(fn)
+
+
+def _m3_pill_button(ctx, label, bg_color, fg_color, ripple_color, stroke_color=0, pad_h_dp=18, pad_v_dp=11, text_sp=14.0, on_click=None):
+    from android.widget import TextView
+    from android.view import Gravity
+    from org.telegram.messenger import AndroidUtilities
+
+    btn = TextView(ctx)
+    btn.setText(str(label))
+    btn.setAllCaps(False)
+    btn.setTextSize(1, jfloat(float(text_sp)))
+    btn.setTypeface(AndroidUtilities.bold())
+    btn.setTextColor(_to_jint(fg_color))
+    btn.setGravity(Gravity.CENTER)
+    btn.setSingleLine(True)
+    btn.setElevation(jfloat(0.0))
+    btn.setPadding(_m3_dp(pad_h_dp), _m3_dp(pad_v_dp), _m3_dp(pad_h_dp), _m3_dp(pad_v_dp))
+    btn.setBackground(_m3_ripple(bg_color, ripple_color, 999, 999, stroke_color))
+    btn.setClickable(True)
+    btn.setFocusable(True)
+    if on_click is not None:
+        listener = _m3_make_click(on_click)
+        btn.setOnClickListener(listener)
+        btn.setTag(listener)
+    return btn
+
+
+def _m3_input_box(ctx, pal, initial_text="", hint="", input_type=None):
+    from android.widget import EditText
+    from android.view import Gravity
+
+    et = EditText(ctx)
+    et.setText(str(initial_text or ""))
+    if hint:
+        et.setHint(str(hint))
+    et.setTextSize(1, jfloat(15.0))
+    et.setTextColor(pal.on_surface)
+    et.setHintTextColor(pal.on_surface_variant)
+    et.setSingleLine(True)
+    et.setGravity(Gravity.CENTER_VERTICAL)
+    et.setPadding(_m3_dp(14), _m3_dp(12), _m3_dp(14), _m3_dp(12))
+    et.setBackground(_m3_shape(pal.surface_container_highest, 12, 12, pal.outline))
+    if input_type is not None:
+        try:
+            et.setInputType(int(input_type))
+        except Exception:
+            pass
+    try:
+        et.setSelection(len(str(initial_text or "")))
+    except Exception:
+        pass
+    return et
 
 
 class ScrollYHook(MethodHook):
@@ -1379,14 +1627,13 @@ class AuthorChannelHelper:
             from android.widget import LinearLayout, TextView, ImageView
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
-            from org.telegram.ui.ActionBar import Theme
 
-            dp = AndroidUtilities.dp
+            pal = _M3Palette.resolve(act)
 
             layout = LinearLayout(act)
             layout.setOrientation(LinearLayout.VERTICAL)
             layout.setGravity(Gravity.CENTER_HORIZONTAL)
-            layout.setPadding(dp(24), dp(20), dp(24), dp(10))
+            layout.setPadding(_m3_dp(20), _m3_dp(18), _m3_dp(20), _m3_dp(10))
 
             sticker_drawable = None
             if self.icon_sticker:
@@ -1394,40 +1641,46 @@ class AuthorChannelHelper:
                     import client_utils as _cu
                     _csd_fn = getattr(_cu, "create_sticker_drawable", None)
                     if callable(_csd_fn):
-                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
+                        sticker_drawable = _csd_fn(self.icon_sticker, _m3_dp(112), _m3_dp(112))
                 except Exception:
                     pass
 
             if sticker_drawable is not None:
                 iv = ImageView(act)
                 iv.setImageDrawable(sticker_drawable)
-                lp_iv = LinearLayout.LayoutParams(dp(120), dp(120))
+                lp_iv = LinearLayout.LayoutParams(_m3_dp(112), _m3_dp(112))
                 lp_iv.gravity = Gravity.CENTER_HORIZONTAL
-                lp_iv.bottomMargin = dp(14)
+                lp_iv.bottomMargin = _m3_dp(12)
                 layout.addView(iv, lp_iv)
+
+            card = LinearLayout(act)
+            card.setOrientation(LinearLayout.VERTICAL)
+            card.setGravity(Gravity.CENTER_HORIZONTAL)
+            card.setBackground(_m3_shape(pal.surface_container, 20, 20, pal.outline_variant))
+            card.setElevation(jfloat(0.0))
+            card.setPadding(_m3_dp(18), _m3_dp(16), _m3_dp(18), _m3_dp(16))
 
             if title_text:
                 tt = TextView(act)
                 tt.setText(title_text)
-                tt.setTextSize(19.0)
+                tt.setTextSize(1, jfloat(19.0))
                 tt.setTypeface(AndroidUtilities.bold())
-                tt.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                tt.setTextColor(pal.on_surface)
                 tt.setGravity(Gravity.CENTER_HORIZONTAL)
                 lp_t = LinearLayout.LayoutParams(-1, -2)
-                lp_t.bottomMargin = dp(8)
-                layout.addView(tt, lp_t)
+                lp_t.bottomMargin = _m3_dp(8)
+                card.addView(tt, lp_t)
 
             if message_text:
                 mt = TextView(act)
                 mt.setText(message_text)
-                mt.setTextSize(15.0)
-                mt.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
-                mt.setLineSpacing(float(dp(3)), 1.0)
+                mt.setTextSize(1, jfloat(14.5))
+                mt.setTextColor(pal.on_surface_variant)
+                mt.setLineSpacing(jfloat(float(_m3_dp(3))), jfloat(1.0))
                 mt.setGravity(Gravity.CENTER_HORIZONTAL)
-                lp_m = LinearLayout.LayoutParams(-1, -2)
-                mt.setLayoutParams(lp_m)
-                layout.addView(mt)
+                card.addView(mt, LinearLayout.LayoutParams(-1, -2))
 
+            layout.addView(card, LinearLayout.LayoutParams(-1, -2))
             return layout
         except Exception:
             return None
@@ -1435,15 +1688,135 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._stopped or self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active():
+                    return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
-                if not frag: return
+                if not frag:
+                    return
                 act = frag.getParentActivity()
-                if not act: return
+                if not act:
+                    return
 
                 links = self._get_links()
                 url = links.get("channel_url", "https://t.me/MaxExteraPlugins")
+
+                def do_open_channel(_v=None):
+                    self._dismiss_active_dialog()
+                    self.plugin.set_setting("last_prompted_version", current_ver)
+                    self._open_url(url)
+
+                def do_remind_later(_v=None):
+                    self._dismiss_active_dialog()
+                    self.plugin.set_setting("last_prompted_version", current_ver)
+
+                def do_never_show(_v=None):
+                    self._dismiss_active_dialog()
+                    self.plugin.set_setting("never_show_sub_prompt", True)
+                    self.plugin.set_setting("last_prompted_version", current_ver)
+
+                try:
+                    from android.app import Dialog
+                    from android.content import DialogInterface
+                    from android.graphics.drawable import ColorDrawable
+                    from android.view import Gravity, Window
+                    from android.widget import FrameLayout, LinearLayout
+
+                    pal = _M3Palette.resolve(act)
+                    dlg = Dialog(act)
+                    dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+                    wrapper = FrameLayout(act)
+                    wrapper.setPadding(_m3_dp(20), _m3_dp(16), _m3_dp(20), _m3_dp(16) + _m3_nav_bottom())
+
+                    sheet = LinearLayout(act)
+                    sheet.setOrientation(LinearLayout.VERTICAL)
+                    sheet.setGravity(Gravity.CENTER_HORIZONTAL)
+                    sheet.setBackground(_m3_shape(pal.surface_container_high, 28, 28, pal.outline_variant))
+                    sheet.setElevation(jfloat(0.0))
+                    sheet.setPadding(_m3_dp(4), _m3_dp(6), _m3_dp(4), _m3_dp(18))
+
+                    content = self._create_card_content(act, self.tr("install_card_title"), self.tr("install_card_msg"))
+                    if content is not None:
+                        sheet.addView(content, LinearLayout.LayoutParams(-1, -2))
+
+                    btn_box = LinearLayout(act)
+                    btn_box.setOrientation(LinearLayout.VERTICAL)
+                    btn_box.setPadding(_m3_dp(20), _m3_dp(6), _m3_dp(20), 0)
+
+                    primary_btn = _m3_pill_button(
+                        act,
+                        self.tr("open_channel_btn"),
+                        pal.primary,
+                        pal.on_primary,
+                        _m3_with_alpha(pal.on_primary, 0x29),
+                        pad_h_dp=20,
+                        pad_v_dp=12,
+                        text_sp=14.5,
+                        on_click=do_open_channel,
+                    )
+                    lp_p = LinearLayout.LayoutParams(-1, -2)
+                    lp_p.bottomMargin = _m3_dp(8)
+                    btn_box.addView(primary_btn, lp_p)
+
+                    later_btn = _m3_pill_button(
+                        act,
+                        self.tr("remind_later_btn"),
+                        pal.secondary_container,
+                        pal.on_secondary_container,
+                        _m3_with_alpha(pal.on_secondary_container, 0x24),
+                        pad_h_dp=20,
+                        pad_v_dp=11,
+                        text_sp=14.0,
+                        on_click=do_remind_later,
+                    )
+                    lp_l = LinearLayout.LayoutParams(-1, -2)
+                    lp_l.bottomMargin = _m3_dp(4)
+                    btn_box.addView(later_btn, lp_l)
+
+                    never_btn = _m3_pill_button(
+                        act,
+                        self.tr("never_show_btn"),
+                        0x00000000,
+                        pal.on_surface_variant,
+                        _m3_with_alpha(pal.on_surface, 0x1F),
+                        pad_h_dp=16,
+                        pad_v_dp=9,
+                        text_sp=13.5,
+                        on_click=do_never_show,
+                    )
+                    btn_box.addView(never_btn, LinearLayout.LayoutParams(-1, -2))
+
+                    sheet.addView(btn_box, LinearLayout.LayoutParams(-1, -2))
+                    wrapper.addView(sheet, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+                    dlg.setContentView(wrapper)
+                    dlg.setCancelable(True)
+                    dlg.setCanceledOnTouchOutside(True)
+
+                    helper_ref = self
+
+                    class _SubDismiss(dynamic_proxy(DialogInterface.OnDismissListener)):
+                        def onDismiss(self, _d):
+                            helper_ref.plugin.set_setting("last_prompted_version", current_ver)
+                            if helper_ref._active_dialog == dlg:
+                                helper_ref._active_dialog = None
+
+                    dismiss_cb = _SubDismiss()
+                    dlg.setOnDismissListener(dismiss_cb)
+                    wrapper.setTag(dismiss_cb)
+
+                    win = dlg.getWindow()
+                    if win is not None:
+                        win.setBackgroundDrawable(ColorDrawable(0))
+                        win.setLayout(-1, -2)
+                        win.setGravity(Gravity.CENTER)
+
+                    dlg.show()
+                    self._active_dialog = dlg
+                    self.plugin.set_setting("last_prompted_version", current_ver)
+                    return
+                except Exception:
+                    pass
 
                 from ui.alert import AlertDialogBuilder
                 b = AlertDialogBuilder(act)
@@ -1454,23 +1827,9 @@ class AuthorChannelHelper:
                     b.set_title(self.tr("install_card_title"))
                     b.set_message(self.tr("install_card_msg"))
 
-                def on_open_channel(dialog, which):
-                    self._dismiss_active_dialog()
-                    self.plugin.set_setting("last_prompted_version", current_ver)
-                    self._open_url(url)
-
-                def on_remind_later(dialog, which):
-                    self._dismiss_active_dialog()
-                    self.plugin.set_setting("last_prompted_version", current_ver)
-
-                def on_never_show(dialog, which):
-                    self._dismiss_active_dialog()
-                    self.plugin.set_setting("never_show_sub_prompt", True)
-                    self.plugin.set_setting("last_prompted_version", current_ver)
-
-                b.set_positive_button(self.tr("open_channel_btn"), on_open_channel)
-                b.set_neutral_button(self.tr("remind_later_btn"), on_remind_later)
-                b.set_negative_button(self.tr("never_show_btn"), on_never_show)
+                b.set_positive_button(self.tr("open_channel_btn"), lambda d, w: do_open_channel())
+                b.set_neutral_button(self.tr("remind_later_btn"), lambda d, w: do_remind_later())
+                b.set_negative_button(self.tr("never_show_btn"), lambda d, w: do_never_show())
 
                 def on_dismiss(builder):
                     self.plugin.set_setting("last_prompted_version", current_ver)
@@ -1665,7 +2024,7 @@ class SearchBarControlPlugin(BasePlugin):
         except Exception:
             pass
 
-    def _style_preview_bar(self, bar, search_icon, hint_view, close_icon):
+    def _style_preview_bar(self, bar, search_icon, hint_view, close_icon, radius_badge=None, radius_override=None):
         try:
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
@@ -1676,12 +2035,14 @@ class SearchBarControlPlugin(BasePlugin):
             bg_color = parse_color(self.get_setting("panel_bg_color", ""))
             text_color = parse_color(self.get_setting("panel_text_color", ""))
             icon_color = parse_color(self.get_setting("panel_icon_color", ""))
-            radius_str = self.get_setting("panel_radius", "")
+            radius_str = radius_override if radius_override is not None else self.get_setting("panel_radius", "")
 
             radius = 24.0
-            if radius_str and str(radius_str).strip():
+            has_custom_radius = False
+            if radius_str is not None and str(radius_str).strip():
                 try:
                     radius = max(0.0, float(str(radius_str).strip()))
+                    has_custom_radius = True
                 except Exception:
                     radius = 24.0
 
@@ -1690,7 +2051,7 @@ class SearchBarControlPlugin(BasePlugin):
 
             drawable = GradientDrawable()
             drawable.setColor(bg_color if bg_color is not None else default_bg)
-            drawable.setCornerRadius(float(dp(jfloat(radius))))
+            drawable.setCornerRadius(jfloat(float(dp(jfloat(radius)))))
             bar.setBackground(drawable)
 
             effective_text = text_color if text_color is not None else default_text
@@ -1700,6 +2061,13 @@ class SearchBarControlPlugin(BasePlugin):
             cf = PorterDuffColorFilter(effective_icon, PorterDuff.Mode.SRC_IN)
             search_icon.setColorFilter(cf)
             close_icon.setColorFilter(cf)
+
+            if radius_badge is not None:
+                if has_custom_radius:
+                    r_label = f"{int(radius)} dp" if float(radius).is_integer() else f"{radius:.1f} dp"
+                else:
+                    r_label = "По умолчанию · 24 dp" if is_ru_locale() else "Default · 24 dp"
+                radius_badge.setText(r_label)
         except Exception:
             pass
 
@@ -1712,9 +2080,411 @@ class SearchBarControlPlugin(BasePlugin):
             parts = ref.get("bar_ref")
             bar = parts() if parts is not None else None
             if bar is not None:
-                self._style_preview_bar(bar, ref["search"], ref["hint"], ref["close"])
+                self._style_preview_bar(
+                    bar,
+                    ref["search"],
+                    ref["hint"],
+                    ref["close"],
+                    radius_badge=ref.get("badge"),
+                )
                 alive.append(ref)
         self._preview_refs = alive
+
+    def _build_preview_bar(self, context):
+        from android.view import ViewGroup, Gravity
+        from android.widget import FrameLayout, ImageView, TextView
+        from org.telegram.messenger import R as TelegramR
+
+        bar = FrameLayout(context)
+        bar.setElevation(jfloat(0.0))
+
+        search_icon = ImageView(context)
+        search_icon.setScaleType(ImageView.ScaleType.CENTER)
+        search_icon.setImageResource(TelegramR.drawable.outline_search_1_24)
+        si_lp = FrameLayout.LayoutParams(_m3_dp(24), _m3_dp(24), Gravity.CENTER_VERTICAL | Gravity.LEFT)
+        si_lp.leftMargin = _m3_dp(12)
+        bar.addView(search_icon, si_lp)
+
+        hint_view = TextView(context)
+        hint_view.setText("Поиск чатов" if is_ru_locale() else "Search chats")
+        hint_view.setTextSize(1, jfloat(15.0))
+        hint_view.setSingleLine(True)
+        hint_lp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER_VERTICAL | Gravity.LEFT,
+        )
+        hint_lp.leftMargin = _m3_dp(48)
+        hint_lp.rightMargin = _m3_dp(48)
+        bar.addView(hint_view, hint_lp)
+
+        close_icon = ImageView(context)
+        close_icon.setScaleType(ImageView.ScaleType.CENTER)
+        close_icon.setImageResource(TelegramR.drawable.miniplayer_close)
+        close_icon.setAlpha(jfloat(0.55))
+        ci_lp = FrameLayout.LayoutParams(_m3_dp(24), _m3_dp(24), Gravity.CENTER_VERTICAL | Gravity.RIGHT)
+        ci_lp.rightMargin = _m3_dp(12)
+        bar.addView(close_icon, ci_lp)
+
+        return bar, search_icon, hint_view, close_icon
+
+    def _dismiss_style_sheet(self):
+        sheet = getattr(self, "_style_sheet", None)
+        self._style_sheet = None
+        if sheet is not None:
+            try:
+                sheet.dismiss()
+            except Exception:
+                pass
+
+    def _show_style_editor_sheet(self, _view=None):
+        def show():
+            self._dismiss_style_sheet()
+            try:
+                from android.app import Dialog
+                from android.content import DialogInterface
+                from android.graphics.drawable import ColorDrawable
+                from android.text import InputType, TextWatcher
+                from android.view import Gravity, View, ViewGroup, Window
+                from android.widget import FrameLayout, LinearLayout, ScrollView, TextView
+                from org.telegram.messenger import AndroidUtilities
+                from org.telegram.ui.ActionBar import Theme
+
+                frag = get_last_fragment()
+                act = frag.getParentActivity() if frag is not None else None
+                if act is None:
+                    return
+
+                is_ru = is_ru_locale()
+                pal = _M3Palette.resolve(act)
+                default_bg = Theme.multAlpha(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText), 0.08)
+                default_text = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText)
+
+                dlg = Dialog(act)
+                dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+                root = LinearLayout(act)
+                root.setOrientation(LinearLayout.VERTICAL)
+                root.setBackground(_m3_shape(pal.surface_container_low, 28, 0, 0))
+                root.setElevation(jfloat(0.0))
+                root.setPadding(_m3_dp(20), _m3_dp(10), _m3_dp(20), _m3_dp(16) + _m3_nav_bottom())
+
+                handle = View(act)
+                handle.setBackground(_m3_shape(pal.outline_variant, 999, 999, 0))
+                lp_h = LinearLayout.LayoutParams(_m3_dp(36), _m3_dp(4))
+                lp_h.gravity = Gravity.CENTER_HORIZONTAL
+                lp_h.bottomMargin = _m3_dp(14)
+                root.addView(handle, lp_h)
+
+                title = TextView(act)
+                title.setText("Кастомизация панели" if is_ru else "Panel Customization")
+                title.setTextSize(1, jfloat(20.0))
+                title.setTypeface(AndroidUtilities.bold())
+                title.setTextColor(pal.on_surface)
+                lp_title = LinearLayout.LayoutParams(-1, -2)
+                lp_title.bottomMargin = _m3_dp(4)
+                root.addView(title, lp_title)
+
+                subtitle = TextView(act)
+                subtitle.setText(
+                    "Живой предпросмотр, цвета и радиус скругления"
+                    if is_ru
+                    else "Live preview, colors, and corner radius"
+                )
+                subtitle.setTextSize(1, jfloat(13.0))
+                subtitle.setTextColor(pal.on_surface_variant)
+                lp_sub = LinearLayout.LayoutParams(-1, -2)
+                lp_sub.bottomMargin = _m3_dp(14)
+                root.addView(subtitle, lp_sub)
+
+                scroll = ScrollView(act)
+                scroll.setOverScrollMode(View.OVER_SCROLL_NEVER)
+                body = LinearLayout(act)
+                body.setOrientation(LinearLayout.VERTICAL)
+
+                # Live preview card (20dp flat tonal)
+                prev_card = LinearLayout(act)
+                prev_card.setOrientation(LinearLayout.VERTICAL)
+                prev_card.setBackground(_m3_shape(pal.surface_container, 20, 20, pal.outline_variant))
+                prev_card.setElevation(jfloat(0.0))
+                prev_card.setPadding(_m3_dp(14), _m3_dp(12), _m3_dp(14), _m3_dp(14))
+
+                prev_hdr = LinearLayout(act)
+                prev_hdr.setOrientation(LinearLayout.HORIZONTAL)
+                prev_hdr.setGravity(Gravity.CENTER_VERTICAL)
+
+                prev_lbl = TextView(act)
+                prev_lbl.setText("Предпросмотр" if is_ru else "Live Preview")
+                prev_lbl.setTextSize(1, jfloat(12.5))
+                prev_lbl.setTypeface(AndroidUtilities.bold())
+                prev_lbl.setTextColor(pal.on_surface_variant)
+                prev_hdr.addView(prev_lbl, LinearLayout.LayoutParams(0, -2, jfloat(1.0)))
+
+                sheet_badge = TextView(act)
+                sheet_badge.setTextSize(1, jfloat(11.5))
+                sheet_badge.setTypeface(AndroidUtilities.bold())
+                sheet_badge.setTextColor(pal.on_secondary_container)
+                sheet_badge.setBackground(_m3_shape(pal.secondary_container, 999, 999, 0))
+                sheet_badge.setPadding(_m3_dp(10), _m3_dp(3), _m3_dp(10), _m3_dp(3))
+                prev_hdr.addView(sheet_badge, LinearLayout.LayoutParams(-2, -2))
+
+                lp_ph = LinearLayout.LayoutParams(-1, -2)
+                lp_ph.bottomMargin = _m3_dp(10)
+                prev_card.addView(prev_hdr, lp_ph)
+
+                bar, si, hi, ci = self._build_preview_bar(act)
+                prev_card.addView(bar, LinearLayout.LayoutParams(-1, _m3_dp(48)))
+                self._style_preview_bar(bar, si, hi, ci, radius_badge=sheet_badge)
+
+                lp_pc = LinearLayout.LayoutParams(-1, -2)
+                lp_pc.bottomMargin = _m3_dp(12)
+                body.addView(prev_card, lp_pc)
+
+                # Color swatches tonal card (20dp)
+                colors_card = LinearLayout(act)
+                colors_card.setOrientation(LinearLayout.VERTICAL)
+                colors_card.setBackground(_m3_shape(pal.surface_container, 20, 20, pal.outline_variant))
+                colors_card.setElevation(jfloat(0.0))
+                colors_card.setPadding(_m3_dp(14), _m3_dp(12), _m3_dp(14), _m3_dp(14))
+
+                c_lbl = TextView(act)
+                c_lbl.setText("Цвета панели" if is_ru else "Panel Colors")
+                c_lbl.setTextSize(1, jfloat(12.5))
+                c_lbl.setTypeface(AndroidUtilities.bold())
+                c_lbl.setTextColor(pal.on_surface_variant)
+                lp_cl = LinearLayout.LayoutParams(-1, -2)
+                lp_cl.bottomMargin = _m3_dp(10)
+                colors_card.addView(c_lbl, lp_cl)
+
+                swatch_row = LinearLayout(act)
+                swatch_row.setOrientation(LinearLayout.HORIZONTAL)
+                color_specs = [
+                    ("panel_bg_color", "Фон" if is_ru else "Background", default_bg),
+                    ("panel_text_color", "Текст" if is_ru else "Hint", default_text),
+                    ("panel_icon_color", "Иконки" if is_ru else "Icons", default_text),
+                ]
+                for idx, (c_key, c_title, c_def) in enumerate(color_specs):
+                    cur_c = parse_color(self.get_setting(c_key, ""))
+                    dot_c = cur_c if cur_c is not None else c_def
+
+                    chip = LinearLayout(act)
+                    chip.setOrientation(LinearLayout.HORIZONTAL)
+                    chip.setGravity(Gravity.CENTER)
+                    chip.setPadding(_m3_dp(10), _m3_dp(9), _m3_dp(10), _m3_dp(9))
+                    chip.setBackground(
+                        _m3_ripple(
+                            pal.surface_container_high,
+                            _m3_with_alpha(pal.on_surface, 0x22),
+                            999,
+                            999,
+                            pal.outline_variant,
+                        )
+                    )
+                    chip.setClickable(True)
+                    chip.setFocusable(True)
+
+                    dot = View(act)
+                    dot.setBackground(_m3_shape(dot_c, 999, 999, pal.outline))
+                    lp_dot = LinearLayout.LayoutParams(_m3_dp(14), _m3_dp(14))
+                    lp_dot.rightMargin = _m3_dp(6)
+                    chip.addView(dot, lp_dot)
+
+                    ct = TextView(act)
+                    ct.setText(c_title)
+                    ct.setTextSize(1, jfloat(13.0))
+                    ct.setTypeface(AndroidUtilities.bold())
+                    ct.setTextColor(pal.on_surface)
+                    ct.setSingleLine(True)
+                    chip.addView(ct, LinearLayout.LayoutParams(-2, -2))
+
+                    def _make_pick(k, d_col):
+                        def _on_pick(_v=None):
+                            self._dismiss_style_sheet()
+                            self._show_color_picker(k, d_col)
+                        return _on_pick
+
+                    c_listener = _m3_make_click(_make_pick(c_key, c_def))
+                    chip.setOnClickListener(c_listener)
+                    chip.setTag(c_listener)
+
+                    lp_chip = LinearLayout.LayoutParams(0, -2, jfloat(1.0))
+                    if idx > 0:
+                        lp_chip.leftMargin = _m3_dp(8)
+                    swatch_row.addView(chip, lp_chip)
+
+                colors_card.addView(swatch_row, LinearLayout.LayoutParams(-1, -2))
+                lp_cc = LinearLayout.LayoutParams(-1, -2)
+                lp_cc.bottomMargin = _m3_dp(12)
+                body.addView(colors_card, lp_cc)
+
+                # Corner radius tonal card (20dp) with 12dp input + 999dp preset chips
+                rad_card = LinearLayout(act)
+                rad_card.setOrientation(LinearLayout.VERTICAL)
+                rad_card.setBackground(_m3_shape(pal.surface_container, 20, 20, pal.outline_variant))
+                rad_card.setElevation(jfloat(0.0))
+                rad_card.setPadding(_m3_dp(14), _m3_dp(12), _m3_dp(14), _m3_dp(14))
+
+                r_lbl = TextView(act)
+                r_lbl.setText("Закругление углов (dp)" if is_ru else "Corner Radius (dp)")
+                r_lbl.setTextSize(1, jfloat(12.5))
+                r_lbl.setTypeface(AndroidUtilities.bold())
+                r_lbl.setTextColor(pal.on_surface_variant)
+                lp_rl = LinearLayout.LayoutParams(-1, -2)
+                lp_rl.bottomMargin = _m3_dp(8)
+                rad_card.addView(r_lbl, lp_rl)
+
+                cur_radius = str(self.get_setting("panel_radius", "") or "").strip()
+                rad_input = _m3_input_box(
+                    act,
+                    pal,
+                    initial_text=cur_radius,
+                    hint="Например: 24 (пусто = по умолчанию)" if is_ru else "e.g. 24 (empty = default)",
+                    input_type=InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL,
+                )
+                lp_ri = LinearLayout.LayoutParams(-1, -2)
+                lp_ri.bottomMargin = _m3_dp(10)
+                rad_card.addView(rad_input, lp_ri)
+
+                presets = ["0", "8", "14", "20", "24", "32"]
+                preset_views = []
+                preset_row = LinearLayout(act)
+                preset_row.setOrientation(LinearLayout.HORIZONTAL)
+
+                def _update_preset_styles(val_text):
+                    clean = str(val_text or "").strip()
+                    for p_val, p_btn in preset_views:
+                        active = (clean == p_val)
+                        bg = pal.primary_container if active else pal.surface_container_high
+                        fg = pal.on_primary_container if active else pal.on_surface_variant
+                        st = 0 if active else pal.outline_variant
+                        p_btn.setTextColor(_to_jint(fg))
+                        p_btn.setBackground(_m3_ripple(bg, _m3_with_alpha(fg, 0x24), 999, 999, st))
+
+                for p_idx, p_val in enumerate(presets):
+                    def _make_preset(v_str):
+                        def _on_preset(_v=None):
+                            rad_input.setText(v_str)
+                            try:
+                                rad_input.setSelection(len(v_str))
+                            except Exception:
+                                pass
+                        return _on_preset
+
+                    p_btn = _m3_pill_button(
+                        act,
+                        p_val,
+                        pal.surface_container_high,
+                        pal.on_surface_variant,
+                        _m3_with_alpha(pal.on_surface, 0x22),
+                        stroke_color=pal.outline_variant,
+                        pad_h_dp=6,
+                        pad_v_dp=7,
+                        text_sp=12.5,
+                        on_click=_make_preset(p_val),
+                    )
+                    lp_pb = LinearLayout.LayoutParams(0, -2, jfloat(1.0))
+                    if p_idx > 0:
+                        lp_pb.leftMargin = _m3_dp(6)
+                    preset_row.addView(p_btn, lp_pb)
+                    preset_views.append((p_val, p_btn))
+
+                _update_preset_styles(cur_radius)
+                rad_card.addView(preset_row, LinearLayout.LayoutParams(-1, -2))
+
+                plugin_ref = self
+
+                class _RadiusWatcher(dynamic_proxy(TextWatcher)):
+                    def beforeTextChanged(self, s, start, count, after):
+                        pass
+
+                    def onTextChanged(self, s, start, before, count):
+                        txt = str(s or "").strip()
+                        plugin_ref._style_preview_bar(bar, si, hi, ci, radius_badge=sheet_badge, radius_override=txt)
+                        _update_preset_styles(txt)
+
+                    def afterTextChanged(self, s):
+                        pass
+
+                watcher = _RadiusWatcher()
+                rad_input.addTextChangedListener(watcher)
+                rad_input.setTag(watcher)
+
+                lp_rc = LinearLayout.LayoutParams(-1, -2)
+                lp_rc.bottomMargin = _m3_dp(14)
+                body.addView(rad_card, lp_rc)
+
+                scroll.addView(body, ViewGroup.LayoutParams(-1, -2))
+                root.addView(scroll, LinearLayout.LayoutParams(-1, 0, jfloat(1.0)))
+
+                # Bottom capsule actions
+                actions = LinearLayout(act)
+                actions.setOrientation(LinearLayout.HORIZONTAL)
+
+                def _on_reset(_v=None):
+                    self._dismiss_style_sheet()
+                    self._reset_panel_style()
+
+                def _on_apply(_v=None):
+                    val = str(rad_input.getText() or "").strip()
+                    self.set_setting("panel_radius", val, reload_settings=True)
+                    self._on_style_change(val)
+                    self._dismiss_style_sheet()
+
+                reset_btn = _m3_pill_button(
+                    act,
+                    "Сбросить" if is_ru else "Reset",
+                    pal.secondary_container,
+                    pal.on_secondary_container,
+                    _m3_with_alpha(pal.on_secondary_container, 0x24),
+                    pad_h_dp=16,
+                    pad_v_dp=12,
+                    text_sp=14.0,
+                    on_click=_on_reset,
+                )
+                lp_rst = LinearLayout.LayoutParams(0, -2, jfloat(1.0))
+                lp_rst.rightMargin = _m3_dp(10)
+                actions.addView(reset_btn, lp_rst)
+
+                apply_btn = _m3_pill_button(
+                    act,
+                    "Применить" if is_ru else "Apply",
+                    pal.primary,
+                    pal.on_primary,
+                    _m3_with_alpha(pal.on_primary, 0x29),
+                    pad_h_dp=16,
+                    pad_v_dp=12,
+                    text_sp=14.0,
+                    on_click=_on_apply,
+                )
+                actions.addView(apply_btn, LinearLayout.LayoutParams(0, -2, jfloat(1.3)))
+
+                root.addView(actions, LinearLayout.LayoutParams(-1, -2))
+
+                dlg.setContentView(root)
+                dlg.setCancelable(True)
+                dlg.setCanceledOnTouchOutside(True)
+
+                class _SheetDismiss(dynamic_proxy(DialogInterface.OnDismissListener)):
+                    def onDismiss(self, _d):
+                        if plugin_ref._style_sheet == dlg:
+                            plugin_ref._style_sheet = None
+
+                d_cb = _SheetDismiss()
+                dlg.setOnDismissListener(d_cb)
+                root.setTag(d_cb)
+
+                win = dlg.getWindow()
+                if win is not None:
+                    win.setBackgroundDrawable(ColorDrawable(0))
+                    win.setLayout(-1, -2)
+                    win.setGravity(Gravity.BOTTOM)
+
+                dlg.show()
+                self._style_sheet = dlg
+            except Exception:
+                pass
+
+        run_on_ui_thread(show)
 
     def _preview_item(self):
         if getattr(self, "_preview_factory", None) is None:
@@ -1724,52 +2494,101 @@ class SearchBarControlPlugin(BasePlugin):
 
             def create_view(context, list_view, account, guid, provider):
                 from android.view import ViewGroup, Gravity
-                from android.widget import FrameLayout, ImageView, TextView
-                from org.telegram.messenger import AndroidUtilities, R as TelegramR
-                from org.telegram.ui.ActionBar import Theme
+                from android.widget import FrameLayout, LinearLayout, TextView
+                from org.telegram.messenger import AndroidUtilities
                 from java.lang.ref import WeakReference
 
-                dp = AndroidUtilities.dp
+                is_ru = is_ru_locale()
+                pal = _M3Palette.resolve(context)
+
                 host = FrameLayout(context)
-                host.setLayoutParams(ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(76)))
-                host.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray))
+                host.setLayoutParams(
+                    ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    )
+                )
+                host.setBackgroundColor(pal.surface)
+                host.setPadding(_m3_dp(14), _m3_dp(10), _m3_dp(14), _m3_dp(10))
 
-                bar = FrameLayout(context)
-                bar_lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48), Gravity.CENTER)
-                bar_lp.leftMargin = dp(12)
-                bar_lp.rightMargin = dp(12)
-                host.addView(bar, bar_lp)
+                card = LinearLayout(context)
+                card.setOrientation(LinearLayout.VERTICAL)
+                card.setBackground(_m3_shape(pal.surface_container, 24, 24, pal.outline_variant))
+                card.setElevation(jfloat(0.0))
+                card.setPadding(_m3_dp(16), _m3_dp(14), _m3_dp(16), _m3_dp(14))
 
-                search_icon = ImageView(context)
-                search_icon.setScaleType(ImageView.ScaleType.CENTER)
-                search_icon.setImageResource(TelegramR.drawable.outline_search_1_24)
-                si_lp = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER_VERTICAL | Gravity.LEFT)
-                si_lp.leftMargin = dp(12)
-                bar.addView(search_icon, si_lp)
+                hdr = LinearLayout(context)
+                hdr.setOrientation(LinearLayout.HORIZONTAL)
+                hdr.setGravity(Gravity.CENTER_VERTICAL)
 
-                hint_view = TextView(context)
-                hint_view.setText("Поиск чатов" if is_ru_locale() else "Search chats")
-                hint_view.setTextSize(15.0)
-                hint_view.setSingleLine(True)
-                hint_lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL | Gravity.LEFT)
-                hint_lp.leftMargin = dp(48)
-                hint_lp.rightMargin = dp(48)
-                bar.addView(hint_view, hint_lp)
+                title_tv = TextView(context)
+                title_tv.setText("Предпросмотр" if is_ru else "Live Preview")
+                title_tv.setTextSize(1, jfloat(13.0))
+                title_tv.setTypeface(AndroidUtilities.bold())
+                title_tv.setTextColor(pal.on_surface_variant)
+                hdr.addView(title_tv, LinearLayout.LayoutParams(0, -2, jfloat(1.0)))
 
-                close_icon = ImageView(context)
-                close_icon.setScaleType(ImageView.ScaleType.CENTER)
-                close_icon.setImageResource(TelegramR.drawable.miniplayer_close)
-                close_icon.setAlpha(0.55)
-                ci_lp = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER_VERTICAL | Gravity.RIGHT)
-                ci_lp.rightMargin = dp(12)
-                bar.addView(close_icon, ci_lp)
+                badge_tv = TextView(context)
+                badge_tv.setTextSize(1, jfloat(11.5))
+                badge_tv.setTypeface(AndroidUtilities.bold())
+                badge_tv.setTextColor(pal.on_secondary_container)
+                badge_tv.setBackground(_m3_shape(pal.secondary_container, 999, 999, 0))
+                badge_tv.setPadding(_m3_dp(10), _m3_dp(3), _m3_dp(10), _m3_dp(3))
+                hdr.addView(badge_tv, LinearLayout.LayoutParams(-2, -2))
 
-                plugin._style_preview_bar(bar, search_icon, hint_view, close_icon)
+                lp_hdr = LinearLayout.LayoutParams(-1, -2)
+                lp_hdr.bottomMargin = _m3_dp(10)
+                card.addView(hdr, lp_hdr)
+
+                bar, search_icon, hint_view, close_icon = plugin._build_preview_bar(context)
+                bar_lp = LinearLayout.LayoutParams(-1, _m3_dp(48))
+                bar_lp.bottomMargin = _m3_dp(12)
+                card.addView(bar, bar_lp)
+
+                btn_row = LinearLayout(context)
+                btn_row.setOrientation(LinearLayout.HORIZONTAL)
+
+                edit_btn = _m3_pill_button(
+                    context,
+                    "Настроить стиль" if is_ru else "Customize Style",
+                    pal.primary_container,
+                    pal.on_primary_container,
+                    _m3_with_alpha(pal.on_primary_container, 0x24),
+                    pad_h_dp=14,
+                    pad_v_dp=9,
+                    text_sp=13.0,
+                    on_click=plugin._show_style_editor_sheet,
+                )
+                lp_eb = LinearLayout.LayoutParams(0, -2, jfloat(1.4))
+                lp_eb.rightMargin = _m3_dp(8)
+                btn_row.addView(edit_btn, lp_eb)
+
+                reset_btn = _m3_pill_button(
+                    context,
+                    "Сбросить" if is_ru else "Reset",
+                    pal.error_container,
+                    pal.on_error_container,
+                    _m3_with_alpha(pal.on_error_container, 0x24),
+                    pad_h_dp=14,
+                    pad_v_dp=9,
+                    text_sp=13.0,
+                    on_click=plugin._reset_panel_style,
+                )
+                btn_row.addView(reset_btn, LinearLayout.LayoutParams(0, -2, jfloat(1.0)))
+
+                card.addView(btn_row, LinearLayout.LayoutParams(-1, -2))
+                host.addView(card, FrameLayout.LayoutParams(-1, -2))
+
+                plugin._style_preview_bar(bar, search_icon, hint_view, close_icon, radius_badge=badge_tv)
                 ref = {
                     "bar_ref": WeakReference(bar).get,
                     "search": search_icon,
                     "hint": hint_view,
                     "close": close_icon,
+                    "badge": badge_tv,
+                    "title": title_tv,
+                    "edit_btn": edit_btn,
+                    "reset_btn": reset_btn,
                 }
                 host.setTag(ref)
                 plugin._preview_refs.append(ref)
@@ -1782,8 +2601,21 @@ class SearchBarControlPlugin(BasePlugin):
                 if isinstance(ref, dict):
                     bar = ref["bar_ref"]()
                     if bar is not None:
-                        ref["hint"].setText("Поиск чатов" if is_ru_locale() else "Search chats")
-                        plugin._style_preview_bar(bar, ref["search"], ref["hint"], ref["close"])
+                        is_ru = is_ru_locale()
+                        ref["hint"].setText("Поиск чатов" if is_ru else "Search chats")
+                        if ref.get("title") is not None:
+                            ref["title"].setText("Предпросмотр" if is_ru else "Live Preview")
+                        if ref.get("edit_btn") is not None:
+                            ref["edit_btn"].setText("Настроить стиль" if is_ru else "Customize Style")
+                        if ref.get("reset_btn") is not None:
+                            ref["reset_btn"].setText("Сбросить" if is_ru else "Reset")
+                        plugin._style_preview_bar(
+                            bar,
+                            ref["search"],
+                            ref["hint"],
+                            ref["close"],
+                            radius_badge=ref.get("badge"),
+                        )
 
             self._preview_factory = SimpleSettingFactory(
                 create_view,
@@ -1978,6 +2810,7 @@ class SearchBarControlPlugin(BasePlugin):
 
     def on_plugin_unload(self):
         self._dismiss_picker()
+        self._dismiss_style_sheet()
         factory = getattr(self, "_preview_factory", None)
         if factory is not None:
             try:
