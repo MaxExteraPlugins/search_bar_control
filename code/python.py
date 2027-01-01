@@ -14,7 +14,7 @@ __id__ = "search_bar_control"
 __name__ = "Search Bar Control"
 __description__ = "Pins the search bar on the main page and helps collapse stories."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "4.1.5"
+__version__ = "4.1.19"
 __icon__ = "MaxExteraPluginsStickers/3"
 __min_version__ = "13.1.1"
 __app_version__ = ">=12.5.1"
@@ -351,8 +351,11 @@ class ScrollYHook(MethodHook):
         self._search_dp = None
         self._scroll_vertically_depth = 0
         self._hooked_lm_classes = set()
+        self._hooked_activities = set()
         self._lm_to_activity = {}
         self._recheck_pending = False
+        self._in_force_collapse = False
+        self._in_ensure = False
 
     def _resolve_field(self, instance, name):
         cls_obj = instance.getClass()
@@ -517,29 +520,66 @@ class ScrollYHook(MethodHook):
         return False
 
     def _force_collapsed_stories(self, instance):
-        if not self._has_any_stories(instance):
+        if self._in_force_collapse or not self._has_any_stories(instance):
             return
-        was_true = (self._get_field(instance, "hasStories") == True)
-        self._set_field(instance, "hasStories", False)
-        self._set_field(instance, "animateToHasStories", False)
-        if not self._set_field(instance, "hasOnlySlefStories", True):
-            self._set_field(instance, "hasOnlySelfStories", True)
-        self._set_field(instance, "dialogStoriesCellVisible", True)
-        cell = self._get_field(instance, "dialogStoriesCell")
-        if cell is not None:
-            try:
-                cell.setVisibility(0)
-            except Exception:
-                pass
-        if was_true:
-            self._set_field(instance, "scrollYOffset", jfloat(0.0))
-            self._set_field(instance, "scrollAdditionalOffset", jfloat(0.0))
-            fv = self._get_field(instance, "fragmentView")
-            if fv is not None:
+        self._in_force_collapse = True
+        try:
+            was_true = (self._get_field(instance, "hasStories") == True)
+            self._set_field(instance, "hasStories", False)
+            self._set_field(instance, "animateToHasStories", False)
+            if not self._set_field(instance, "hasOnlySlefStories", True):
+                self._set_field(instance, "hasOnlySelfStories", True)
+            self._set_field(instance, "dialogStoriesCellVisible", True)
+            cell = self._get_field(instance, "dialogStoriesCell")
+            if cell is not None:
                 try:
-                    fv.requestLayout()
+                    cell.setVisibility(0)
                 except Exception:
                     pass
+            if was_true:
+                self._set_field(instance, "scrollAdditionalOffset", jfloat(0.0))
+                # Never write scrollYOffset directly via reflection — that makes
+                # setScrollY(0) early-return and skips checkUi_searchFieldVisibility().
+                self._call_set_scroll_y(instance, 0.0)
+                self._ensure_search_visible(instance)
+                fv = self._get_field(instance, "fragmentView")
+                if fv is not None:
+                    try:
+                        fv.requestLayout()
+                        fv.invalidate()
+                    except Exception:
+                        pass
+
+                def _snap_after_layout():
+                    try:
+                        if not self._should_pin(instance):
+                            return
+                        vps = self._get_field(instance, "viewPages")
+                        if vps is None or len(vps) == 0 or vps[0] is None:
+                            return
+                        vp = vps[0]
+                        self._set_field(instance, "scrollAdditionalOffset", jfloat(0.0))
+                        self._set_field(vp, "pageAdditionalOffset", jfloat(0.0))
+                        lv = self._get_field(vp, "listView")
+                        lm = self._get_field(vp, "layoutManager")
+                        if lv is not None and lm is not None and lv.getScrollState() == 0:
+                            fp = 0
+                            try:
+                                dt = self._get_field(vp, "dialogsType")
+                                ast = self._get_field(vp, "archivePullViewState")
+                                if dt == 0 and ast == 2 and instance.hasHiddenArchive():
+                                    fp = 1
+                            except Exception:
+                                pass
+                            lm.scrollToPositionWithOffset(fp, 0)
+                        self._call_set_scroll_y(instance, 0.0)
+                        self._ensure_search_visible(instance)
+                    except Exception:
+                        pass
+
+                run_on_ui_thread(_snap_after_layout)
+        finally:
+            self._in_force_collapse = False
 
     def _restore_stories(self, instance):
         self._set_field(instance, "hasStories", True)
@@ -664,7 +704,56 @@ class ScrollYHook(MethodHook):
 
         run_on_ui_thread(recheck, 240)
 
+    def _hide_search_item(self, inst):
+        try:
+            if not self._should_pin(inst):
+                return
+            try:
+                from com.exteragram.messenger import ExteraConfig
+                if ExteraConfig.getHideDialogsSearchBar():
+                    return
+            except Exception:
+                pass
+            if not self._call_is_support_search(inst):
+                return
+            action_bar = self._get_field(inst, "actionBar")
+            if action_bar is not None:
+                try:
+                    if action_bar.isActionModeShowed():
+                        return
+                except Exception:
+                    pass
+            p_am = self._get_field(inst, "progressToActionMode")
+            if p_am is not None and float(p_am) > 0.01:
+                return
+            right_container = self._get_field(inst, "rightSlidingDialogContainer")
+            if right_container is not None:
+                try:
+                    if right_container.hasFragment():
+                        return
+                except Exception:
+                    pass
+            if self._get_field(inst, "searchIsShowed") == True:
+                return
+            anim = self._get_field(inst, "animatorSearchButtonVisible")
+            if anim is not None:
+                try:
+                    anim.setValue(False, False)
+                except Exception:
+                    pass
+            si = self._get_field(inst, "searchItem")
+            if si is not None:
+                if si.getVisibility() != 8:
+                    si.setVisibility(8)
+                if float(si.getAlpha()) > 0.0:
+                    si.setAlpha(jfloat(0.0))
+        except Exception:
+            pass
+
     def _ensure_search_visible(self, inst):
+        if self._in_ensure:
+            return
+        self._in_ensure = True
         try:
             if not self._should_pin(inst):
                 return
@@ -707,16 +796,32 @@ class ScrollYHook(MethodHook):
                         return
                 except Exception:
                     pass
+            vis_changed = False
+            style_changed = False
             if search_field.getVisibility() != 0:
                 search_field.setVisibility(0)
+                vis_changed = True
             if float(search_field.getAlpha()) < 1.0:
                 search_field.setAlpha(jfloat(1.0))
+                style_changed = True
             if float(search_field.getScaleX()) < 0.999:
                 search_field.setScaleX(jfloat(1.0))
+                style_changed = True
             if float(search_field.getScaleY()) < 0.999:
                 search_field.setScaleY(jfloat(1.0))
+                style_changed = True
             if abs(float(search_field.getTranslationX())) > 0.5:
                 search_field.setTranslationX(jfloat(0.0))
+                style_changed = True
+            try:
+                from org.telegram.messenger import AndroidUtilities
+                max_ty = float(self._get_search_dp()) * 0.6
+                cur_ty = float(search_field.getTranslationY())
+                if max_ty > 0 and cur_ty < -max_ty:
+                    search_field.setTranslationY(jfloat(-float(AndroidUtilities.dp(jfloat(4.0)))))
+                    style_changed = True
+            except Exception:
+                pass
 
             collapse = self.plugin._collapse_stories
             is_archive = (self._get_folder_id(inst) == 1)
@@ -725,13 +830,22 @@ class ScrollYHook(MethodHook):
                 has_stories = False
             min_y = -self._get_dp81() if has_stories else 0.0
             sy = self._get_field(inst, "scrollYOffset")
-            if sy is not None and float(sy) < min_y:
+            scrolled = False
+            if sy is None or float(sy) < min_y:
                 self._call_set_scroll_y(inst, min_y)
+                scrolled = True
+            if vis_changed or style_changed or scrolled:
+                if vis_changed:
+                    search_field.requestLayout()
+                search_field.invalidate()
                 fv = self._get_field(inst, "fragmentView")
                 if fv is not None:
                     fv.invalidate()
+            self._hide_search_item(inst)
         except Exception:
             pass
+        finally:
+            self._in_ensure = False
 
     def _get_activity_for_lm(self, lm):
         try:
@@ -752,12 +866,14 @@ class ScrollYHook(MethodHook):
             view_pages = self._get_field(instance, "viewPages")
             if view_pages is None:
                 return
+            hooked_any = False
             for page in view_pages:
                 if page is None:
                     continue
                 lm = self._get_field(page, "layoutManager")
                 if lm is None:
                     continue
+                hooked_any = True
                 self._lm_to_activity[int(System.identityHashCode(lm))] = WeakReference(instance).get
                 cls_obj = lm.getClass()
                 cls_name = str(cls_obj.getName())
@@ -765,6 +881,10 @@ class ScrollYHook(MethodHook):
                     self._hooked_lm_classes.add(cls_name)
                     self.plugin.hook_all_methods(cls_obj, "scrollVerticallyBy", ScrollVerticallyByHook(self))
                     self.plugin.hook_all_methods(cls_obj, "scrollToPositionWithOffset", ScrollToPositionWithOffsetHook(self))
+            if hooked_any:
+                if len(self._hooked_activities) > 64:
+                    self._hooked_activities.clear()
+                self._hooked_activities.add(int(System.identityHashCode(instance)))
         except Exception:
             pass
 
@@ -781,6 +901,13 @@ class ScrollYHook(MethodHook):
                 self._expanded_by_user = False
                 self._style_applied = False
             self._last_instance = param.thisObject
+
+            try:
+                from java.lang import System
+                if int(System.identityHashCode(param.thisObject)) not in self._hooked_activities:
+                    self._ensure_lm_hooked(param.thisObject)
+            except Exception:
+                pass
 
             should_pin = self._should_pin(param.thisObject)
             collapse = self.plugin._collapse_stories
@@ -813,12 +940,26 @@ class ScrollYHook(MethodHook):
             pass
 
     def after_hooked_method(self, param):
+        inst = param.thisObject
         if not self._style_applied:
             self._style_applied = True
             try:
-                self.apply_style(param.thisObject)
+                self.apply_style(inst)
             except Exception:
                 self._style_applied = False
+        if self._in_ensure or self._in_force_collapse:
+            return
+        try:
+            if not self._should_pin(inst):
+                return
+            sf = self._get_field(inst, "fragmentSearchField")
+            si = self._get_field(inst, "searchItem")
+            sf_bad = (sf is not None and (sf.getVisibility() != 0 or float(sf.getAlpha()) < 0.99))
+            si_bad = (si is not None and si.getVisibility() == 0 and float(si.getAlpha()) > 0.01)
+            if sf_bad or si_bad:
+                self._ensure_search_visible(inst)
+        except Exception:
+            pass
 
 
 class GetMaxScrollYOffsetHook(MethodHook):
@@ -950,6 +1091,32 @@ class CheckSearchVisibilityHook(MethodHook):
         self.syh._ensure_search_visible(param.thisObject)
 
 
+class CheckItemSearchVisibilityHook(MethodHook):
+
+    def __init__(self, scroll_y_hook):
+        self.syh = scroll_y_hook
+
+    def after_hooked_method(self, param):
+        self.syh._hide_search_item(param.thisObject)
+
+
+class OnBecomeVisibleHook(MethodHook):
+
+    def __init__(self, scroll_y_hook, on_resume_hook):
+        self.syh = scroll_y_hook
+        self.orh = on_resume_hook
+
+    def after_hooked_method(self, param):
+        try:
+            inst = param.thisObject
+            self.syh._last_instance = inst
+            self.syh._ensure_lm_hooked(inst)
+            self.syh._ensure_search_visible(inst)
+            self.syh.plugin._restore_top_chat(inst, self.orh)
+        except Exception:
+            pass
+
+
 class CreateViewHook(MethodHook):
 
     def __init__(self, scroll_y_hook):
@@ -959,6 +1126,24 @@ class CreateViewHook(MethodHook):
         inst = param.thisObject
         self.syh._last_instance = inst
         self.syh._ensure_lm_hooked(inst)
+
+        def sync_after_create():
+            try:
+                if self.syh._last_instance is not None and not self.syh._last_instance.equals(inst):
+                    return
+                self.syh._ensure_lm_hooked(inst)
+                self.syh._ensure_search_visible(inst)
+                self.syh.apply_style(inst)
+                orh = getattr(self.syh.plugin, "_on_resume_hook", None)
+                if orh is not None:
+                    self.syh.plugin._restore_top_chat(inst, orh)
+            except Exception:
+                pass
+
+        sync_after_create()
+        run_on_ui_thread(sync_after_create, 150)
+        run_on_ui_thread(sync_after_create, 500)
+        run_on_ui_thread(sync_after_create, 1200)
 
 
 class UpdateHasStoriesHook(MethodHook):
@@ -978,6 +1163,9 @@ class UpdateHasStoriesHook(MethodHook):
                 self.syh._force_collapsed_stories(inst)
                 self.syh._set_field(inst, "scrollAdditionalOffset", jfloat(0.0))
             self.syh._ensure_search_visible(inst)
+            orh = getattr(self.syh.plugin, "_on_resume_hook", None)
+            if orh is not None:
+                self.syh.plugin._restore_top_chat(inst, orh)
         except Exception:
             pass
 
@@ -1060,13 +1248,13 @@ class OnResumeHook(MethodHook):
                 self.syh._set_field(inst, "scrollAdditionalOffset", jfloat(0.0))
                 sy = self.syh._get_field(inst, "scrollYOffset")
                 if sy is not None and float(sy) < 0.0:
-                    self.syh._set_field(inst, "scrollYOffset", jfloat(0.0))
+                    self.syh._call_set_scroll_y(inst, 0.0)
             else:
                 has_stories = (self.syh._get_field(inst, "hasStories") == True)
                 min_y = -self.syh._get_dp81() if has_stories else 0.0
                 sy = self.syh._get_field(inst, "scrollYOffset")
                 if sy is not None and float(sy) < min_y:
-                    self.syh._set_field(inst, "scrollYOffset", jfloat(float(min_y)))
+                    self.syh._call_set_scroll_y(inst, float(min_y))
 
             info = self._get_top_info(inst)
             if info is not None:
@@ -1946,6 +2134,122 @@ class AuthorChannelHelper:
 
 
 class SearchBarControlPlugin(BasePlugin):
+    def _get_dialogs_fragment(self):
+        try:
+            from java import jclass as _jclass
+            LaunchActivity = _jclass("org.telegram.ui.LaunchActivity")
+            if hasattr(LaunchActivity, "getLastFragmentIncludeMainTabs"):
+                f = LaunchActivity.getLastFragmentIncludeMainTabs()
+                if f is not None:
+                    return f
+        except Exception:
+            pass
+        try:
+            return get_last_fragment()
+        except Exception:
+            return None
+
+    def _restore_top_chat(self, frag, on_resume_hook):
+        try:
+            scroll_hook = getattr(self, "_scroll_hook", None)
+            if scroll_hook is None or on_resume_hook is None:
+                return
+            if not scroll_hook._should_pin(frag):
+                return
+            info = on_resume_hook._get_top_info(frag)
+            if info is None:
+                return
+            vp, lv, lm, fp, toff, ttop = info
+            if lv.getScrollState() != 0:
+                return
+            vp_ty = float(vp.getTranslationY())
+            lv_ty = float(lv.getTranslationY())
+            right_c = scroll_hook._get_field(frag, "rightSlidingDialogContainer")
+            in_right = False
+            try:
+                in_right = bool(right_c is not None and right_c.hasFragment())
+            except Exception:
+                pass
+            p_am = scroll_hook._get_field(frag, "progressToActionMode")
+            in_am = (p_am is not None and float(p_am) > 0.01)
+
+            need_layout = False
+            ab_h = 0
+            ft_h = 0
+            search_h = int(scroll_hook._get_search_dp())
+            p_top = int(lv.getPaddingTop())
+            try:
+                ab = scroll_hook._get_field(frag, "actionBar")
+                ab_h = int(ab.getMeasuredHeight()) if ab is not None else 0
+                ft = scroll_hook._get_field(frag, "filterTabsView")
+                ft_h = int(ft.getMeasuredHeight()) if (ft is not None and ft.getVisibility() == 0) else 0
+                if ab_h > 0 and p_top < (ab_h + ft_h + search_h - 4):
+                    need_layout = True
+            except Exception:
+                pass
+
+            if not in_right and not in_am:
+                if abs(vp_ty) > 0.5:
+                    vp.setTranslationY(jfloat(0.0))
+                    need_layout = True
+                if abs(lv_ty) > 0.5:
+                    lv.setTranslationY(jfloat(0.0))
+                    need_layout = True
+
+            holder = lv.findViewHolderForAdapterPosition(fp)
+            top_val = int(holder.itemView.getTop()) if holder is not None else None
+            max_shift = search_h + int(scroll_hook._get_dp81()) + 24
+            shifted = (top_val is not None and (ttop - max_shift) <= top_val < ttop)
+
+            if need_layout:
+                try:
+                    ft = scroll_hook._get_field(frag, "filterTabsView")
+                    if ft is not None and ft.getVisibility() == 0:
+                        anim_ft = scroll_hook._get_field(frag, "animatorFilterTabsVisible")
+                        if anim_ft is not None and float(anim_ft.getFloatValue()) < 0.99:
+                            anim_ft.setValue(True, False)
+                        try:
+                            m_ft = scroll_hook._resolve_method(frag, "checkUi_filterTabsVisible")
+                            if m_ft is not None:
+                                m_ft.invoke(frag)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                try:
+                    scroll_hook._set_field(frag, "scrollAdditionalOffset", jfloat(0.0))
+                    scroll_hook._set_field(vp, "pageAdditionalOffset", jfloat(0.0))
+                    scroll_hook._set_field(frag, "invalidateScrollY", True)
+                except Exception:
+                    pass
+                lm.scrollToPositionWithOffset(fp, toff)
+                scroll_hook._call_set_scroll_y(frag, toff)
+                lv.requestLayout()
+                fv = scroll_hook._get_field(frag, "fragmentView")
+                if fv is not None:
+                    fv.requestLayout()
+                    fv.invalidate()
+            elif shifted:
+                try:
+                    scroll_hook._set_field(frag, "scrollAdditionalOffset", jfloat(0.0))
+                    scroll_hook._set_field(vp, "pageAdditionalOffset", jfloat(0.0))
+                    scroll_hook._set_field(frag, "invalidateScrollY", True)
+                except Exception:
+                    pass
+                lm.scrollToPositionWithOffset(fp, toff)
+                scroll_hook._call_set_scroll_y(frag, toff)
+                try:
+                    delta = int(top_val - ttop)
+                    if delta < 0:
+                        lv.scrollBy(0, delta)
+                except Exception:
+                    pass
+                fv = scroll_hook._get_field(frag, "fragmentView")
+                if fv is not None:
+                    fv.invalidate()
+        except Exception:
+            pass
+
     def on_app_event(self, event_type):
         if hasattr(self, "_author_helper"):
             self._author_helper.on_event(event_type)
@@ -1953,18 +2257,22 @@ class SearchBarControlPlugin(BasePlugin):
             name = str(event_type).upper()
             if name.endswith("RESUME") or name.endswith("START"):
                 scroll_hook = getattr(self, "_scroll_hook", None)
+                on_resume_hook = getattr(self, "_on_resume_hook", None)
                 if scroll_hook is not None:
                     def check_resume():
                         try:
-                            frag = get_last_fragment()
+                            frag = self._get_dialogs_fragment()
                             cls = find_class("org.telegram.ui.DialogsActivity")
                             if frag is not None and cls is not None and cls.isInstance(frag):
                                 scroll_hook._last_instance = frag
                                 scroll_hook._ensure_lm_hooked(frag)
                                 scroll_hook._ensure_search_visible(frag)
+                                scroll_hook.apply_style(frag)
+                                self._restore_top_chat(frag, on_resume_hook)
                         except Exception:
                             pass
                     run_on_ui_thread(check_resume)
+                    run_on_ui_thread(check_resume, 300)
         except Exception:
             pass
 
@@ -1990,8 +2298,13 @@ class SearchBarControlPlugin(BasePlugin):
         except Exception:
             pass
 
+        gsh_hook = GetSearchFieldHeightHook(scroll_hook)
         try:
-            self.hook_all_methods(cls, "getSearchFieldHeight", GetSearchFieldHeightHook(scroll_hook))
+            self.hook_all_methods(cls, "getSearchFieldHeight", gsh_hook)
+        except Exception:
+            pass
+        try:
+            self.hook_all_methods(cls, "-$$Nest$mgetSearchFieldHeight", gsh_hook)
         except Exception:
             pass
 
@@ -2000,7 +2313,13 @@ class SearchBarControlPlugin(BasePlugin):
         except Exception:
             pass
 
+        try:
+            self.hook_all_methods(cls, "checkUi_itemSearchVisibility", CheckItemSearchVisibilityHook(scroll_hook))
+        except Exception:
+            pass
+
         on_resume_hook = OnResumeHook(scroll_hook)
+        self._on_resume_hook = on_resume_hook
         try:
             self.hook_all_methods(cls, "onResume", on_resume_hook)
         except Exception:
@@ -2028,7 +2347,7 @@ class SearchBarControlPlugin(BasePlugin):
 
         def sync_existing():
             try:
-                frag = get_last_fragment()
+                frag = self._get_dialogs_fragment()
                 if frag is None or not cls.isInstance(frag):
                     return
                 scroll_hook._last_instance = frag
@@ -2048,21 +2367,21 @@ class SearchBarControlPlugin(BasePlugin):
                     scroll_hook._call_set_scroll_y(frag, min_y)
                 scroll_hook._ensure_search_visible(frag)
                 scroll_hook.apply_style(frag)
-                info = on_resume_hook._get_top_info(frag)
-                if info is not None:
-                    _, lv, lm, fp, toff, ttop = info
-                    holder = lv.findViewHolderForAdapterPosition(fp)
-                    if holder is not None:
-                        top = int(holder.itemView.getTop())
-                        search_h = scroll_hook._get_search_dp()
-                        if (ttop - search_h - 4) <= top < ttop:
-                            lm.scrollToPositionWithOffset(fp, toff)
+                self._restore_top_chat(frag, on_resume_hook)
             except Exception:
                 pass
 
         run_on_ui_thread(sync_existing)
-        run_on_ui_thread(sync_existing, 500)
-        run_on_ui_thread(sync_existing, 1200)
+        run_on_ui_thread(sync_existing, 300)
+        run_on_ui_thread(sync_existing, 800)
+        run_on_ui_thread(sync_existing, 1500)
+        run_on_ui_thread(sync_existing, 2500)
+        run_on_ui_thread(sync_existing, 4000)
+
+        try:
+            self.hook_all_methods(cls, "onBecomeFullyVisible", OnBecomeVisibleHook(scroll_hook, on_resume_hook))
+        except Exception:
+            pass
 
         try:
             self.hook_all_methods(
